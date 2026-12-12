@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#101827">
+<title>Dragon Sea Battle</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#101827;color:#edf4ff;font-family:Arial,sans-serif}
+h1{text-align:center;color:#72c7ff;font-size:25px;margin:8px 0}
+h2{font-size:18px;margin:12px 0}
+.panel{background:#1b293d;border:1px solid #304762;border-radius:14px;padding:14px;margin:12px 0}
+button,input{font-size:16px;border-radius:9px;padding:12px;border:0}
+button{background:#2389d7;color:white;font-weight:bold;cursor:pointer}
+button:disabled{opacity:.35;cursor:default}
+input{width:100%;background:#edf4ff;color:#101827;margin:8px 0}
+.actions{display:flex;gap:8px;flex-wrap:wrap}
+.actions button{flex:1}
+.status{white-space:pre-line;line-height:1.5;color:#b9dcff}
+.board{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:3px}
+.cell{aspect-ratio:1;padding:0;min-width:0;border-radius:4px;background:#29415d;border:1px solid #45617e;font-size:clamp(10px,3vw,15px)}
+.cell.ship{background:#778da6}
+.cell.hit{background:#e54d55}
+.cell.miss{background:#111c2b}
+.cell.hidden{background:#29415d}
+.cell:disabled{opacity:1}
+.legend{font-size:12px;color:#a9bdd3;margin-top:8px}
+.small{font-size:12px;color:#a9bdd3;overflow-wrap:anywhere}
+#game{display:none}
+</style>
+</head>
+<body>
+<h1>🐉 DRAGON SEA BATTLE</h1>
+
+<div class="panel" id="welcome">
+<h2>Морской бой 10 × 10</h2>
+<p class="status">Создай новую партию или подключись к игре соперника.</p>
+<button style="width:100%" id="create">⚓ Создать новую партию</button>
+<h2>Подключиться к партии</h2>
+<input id="gameCode" maxlength="8" placeholder="Введи код из 8 символов">
+<button style="width:100%" id="join">Подключиться</button>
+</div>
+
+<div id="game">
+<div class="panel">
+<div class="status" id="status">Подключение...</div>
+<div class="small" id="share"></div>
+<div class="actions" style="margin-top:10px">
+<button id="copy">Копировать приглашение</button>
+<button id="back">В меню</button>
+</div>
+</div>
+
+<div class="panel">
+<h2>⚓ Твоё поле</h2>
+<div class="board" id="own"></div>
+<div class="legend">Серый — корабль · Красный — попадание · Тёмный — промах</div>
+</div>
+
+<div class="panel">
+<h2>🎯 Поле противника</h2>
+<div class="board" id="enemy"></div>
+<div class="legend">Нажимай на клетки противника, когда наступит твой ход.</div>
+</div>
+</div>
+
+<div class="small" id="message" style="text-align:center;margin:14px 0"></div>
+
+<script>
+const tg=window.Telegram?.WebApp;
+if(tg){tg.ready();tg.expand();}
+
+const $=id=>document.getElementById(id);
+let gameId=null;
+let busy=false;
+let latestState=null;
+
+async function api(url,method="GET",body=null){
+  const initData=tg?.initData||"";
+  if(!initData)throw new Error("Открой игру через Telegram Mini App.");
+  const headers={
+    "Content-Type":"application/json",
+    "X-Telegram-Init-Data":initData
+  };
+  const response=await fetch(url,{
+    method,
+    headers,
+    body:body?JSON.stringify(body):undefined
+  });
+  const data=await response.json().catch(()=>({}));
+  if(!response.ok)throw new Error(data.error||"Ошибка сервера: "+response.status);
+  return data;
+}
+
+function message(text,error=false){
+  $("message").textContent=text;
+  $("message").style.color=error?"#ff7777":"#8ed5ff";
+}
+
+function showGame(){
+  $("welcome").style.display="none";
+  $("game").style.display="block";
+}
+
+function showMenu(){
+  gameId=null;
+  latestState=null;
+  $("game").style.display="none";
+  $("welcome").style.display="block";
+  $("status").textContent="";
+  $("share").textContent="";
+  message("");
+}
+
+function draw(id,board,clickable){
+  const target=$(id);
+  target.innerHTML="";
+  if(!board)return;
+
+  board.forEach((row,y)=>{
+    row.forEach((cell,x)=>{
+      const b=document.createElement("button");
+      b.className="cell "+cell;
+      b.type="button";
+      b.textContent=cell==="hit"?"✕":cell==="miss"?"·":cell==="ship"?"■":"";
+      b.disabled=!clickable||cell!=="hidden";
+      if(clickable&&cell==="hidden"){
+        b.addEventListener("click",()=>fire(y,x));
+      }
+      target.appendChild(b);
+    });
+  });
+}
+
+async function refresh(){
+  if(!gameId||busy)return;
+  try{
+    const s=await api("/api/state/"+gameId);
+    latestState=s;
+    let status;
+    if(s.status==="waiting"){
+      status="Ожидаем второго игрока.\nКод партии: "+gameId;
+    }else if(s.status==="finished"){
+      status="🏆 Победитель: "+s.winner;
+    }else{
+      status=s.yourTurn?"🎯 ТВОЙ ХОД":"⏳ Ход соперника";
+    }
+    if(s.lastShot){
+      status+="\nПоследний выстрел: "+s.lastShot.by+
+        " — "+s.lastShot.x+s.lastShot.y+
+        ": "+s.lastShot.result;
+    }
+    $("status").textContent=status;
+    $("share").textContent="Код партии: "+gameId+
+      "\nИгроки: "+s.players.join(" — ");
+    draw("own",s.ownBoard,false);
+    draw("enemy",s.enemyBoard,Boolean(s.yourTurn&&s.status==="playing"));
+  }catch(e){
+    message(e.message,true);
+  }
+}
+
+async function createGame(){
+  try{
+    message("Создаём партию...");
+    const result=await api("/api/create","POST");
+    gameId=result.id;
+    $("gameCode").value=gameId;
+    showGame();
+    message("Партия создана!");
+    await refresh();
+  }catch(e){message(e.message,true);}
+}
+
+async function joinGame(id){
+  id=String(id||"").trim().toUpperCase();
+  if(!/^[A-F0-9]{8}$/.test(id)){
+    message("Код партии должен состоять из 8 символов.",true);
+    return;
+  }
+  try{
+    message("Подключаемся к партии...");
+    await api("/api/join","POST",{id});
+    gameId=id;
+    $("gameCode").value=id;
+    showGame();
+    message("Подключение выполнено!");
+    await refresh();
+  }catch(e){message(e.message,true);}
+}
+
+async function fire(y,x){
+  if(busy||!latestState||!latestState.yourTurn)return;
+  busy=true;
+  try{
+    await api("/api/shot","POST",{id:gameId,y,x});
+    await refresh();
+  }catch(e){
+    message(e.message,true);
+  }finally{
+    busy=false;
+    await refresh();
+  }
+}
+
+$("create").addEventListener("click",createGame);
+$("join").addEventListener("click",()=>joinGame($("gameCode").value));
+$("back").addEventListener("click",showMenu);
+
+$("copy").addEventListener("click",async()=>{
+  if(!gameId)return;
+  const link="https://t.me/DragonBzdBot?startapp="+gameId;
+  try{
+    if(tg?.switchInlineQuery){
+      await navigator.clipboard.writeText(link);
+    }else{
+      await navigator.clipboard.writeText(link);
+    }
+    message("Приглашение скопировано.");
+  }catch(e){
+    message("Ссылка для приглашения: "+link);
+  }
+});
+
+const startParam=tg?.initDataUnsafe?.start_param||
+  new URLSearchParams(location.search).get("tgWebAppStartParam");
+
+if(startParam){
+  joinGame(startParam);
+}
+
+setInterval(()=>{
+  if(gameId&&!document.hidden)refresh();
+},2500);
+</script>
+</body>
+</html>
